@@ -1,14 +1,17 @@
+import argparse
+import json
 import re
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
-# 1. Set your list of DOIs here
-DOIS = [
-    "10.48550/arXiv.1706.03762",
-    "10.1145/3292500.3330701",
-    "10.1038/nature14539",
-]
+# 1. Set your single seed DOI here
+SEED_DOI = "10.48550/arXiv.1706.03762"
 
-HTML_TEMPLATE = """<!DOCTYPE html>
+OPENALEX_API = "https://api.openalex.org/works"
+MAX_RELATED_WORKS = 50  # Number of connected works to generate pages for
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -145,6 +148,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       max-width: 78ch;
     }
 
+    .paper-compact-meta {
+      margin-top: 0.4rem;
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: #555550;
+      max-width: 78ch;
+    }
+
     .seed-summary {
       margin-top: 0.5rem;
       max-width: 78ch;
@@ -252,7 +263,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       const toTitleCase = (str) =>
         str
-          ? str.replace(/\\b([a-zA-Z])(\\S*)/g, (_, first, rest) => first.toUpperCase() + rest)
+          ? str.replace(/\b([a-zA-Z])(\S*)/g, (_, first, rest) => first.toUpperCase() + rest)
           : "";
 
       const dateHelpers = {
@@ -607,6 +618,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         return section;
       }
 
+      function createCardMeta(targetProfile) {
+        const parts = [];
+        if (typeof targetProfile.citedByCount === "number") {
+          parts.push(`${targetProfile.citedByCount.toLocaleString("en-US")} citations`);
+        }
+        if (targetProfile.venue) {
+          parts.push(targetProfile.venue);
+        }
+        if (targetProfile.year) {
+          parts.push(String(targetProfile.year));
+        }
+        if (parts.length === 0) return null;
+
+        const metaEl = document.createElement("div");
+        metaEl.className = "paper-compact-meta";
+        metaEl.textContent = parts.join(" · ");
+        return metaEl;
+      }
+
       function renderPaperList(works, seedProfile) {
         if (!works || works.length === 0) {
           const empty = document.createElement("p");
@@ -625,9 +655,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           h2.appendChild(createTitleAnchor(work));
 
           const targetProfile = extractMetadataProfile(work);
+          const cardMeta = createCardMeta(targetProfile);
           const relatedPoints = buildRelatedPoints(seedProfile, targetProfile);
 
           article.appendChild(h2);
+          if (cardMeta) {
+            article.appendChild(cardMeta);
+          }
           if (relatedPoints.length > 0) {
             article.appendChild(createPointsList(relatedPoints));
           }
@@ -714,23 +748,87 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
+def clean_doi(raw_doi: str) -> str:
+    return re.sub(r"^https?://(dx\.)?doi\.org/", "", raw_doi.strip(), flags=re.IGNORECASE)
+
+
 def sanitize_doi_dir(doi: str) -> str:
-    clean = re.sub(r"^https?://(dx\.)?doi\.org/", "", doi.strip(), flags=re.IGNORECASE)
-    return re.sub(r'[<>:"/\\|?*]', "_", clean)
+    return re.sub(r'[<>:"/\\|?*]', "_", clean_doi(doi))
+
+
+def fetch_json(url: str) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "TheCSReader/1.0 (mailto:reader@example.com)"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_connected_dois(seed_doi: str, limit: int = MAX_RELATED_WORKS) -> list[str]:
+    seed_url = f"{OPENALEX_API}/{urllib.parse.quote(f'https://doi.org/{seed_doi}', safe='')}?select=id"
+    seed_data = fetch_json(seed_url)
+    short_id = seed_data["id"].replace("https://openalex.org/", "")
+
+    params = {
+        "filter": f"related_to:{short_id},has_doi:true",
+        "sort": "cited_by_count:desc",
+        "per-page": str(limit),
+        "select": "doi",
+    }
+    related_url = f"{OPENALEX_API}?{urllib.parse.urlencode(params)}"
+    related_data = fetch_json(related_url)
+
+    dois = [seed_doi]
+    seen = {seed_doi.lower()}
+
+    for work in related_data.get("results", []):
+        raw = work.get("doi")
+        if not raw:
+            continue
+        cleaned = clean_doi(raw)
+        if cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            dois.append(cleaned)
+
+    return dois
 
 
 def main():
-    for raw_doi in DOIS:
-        clean_doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", raw_doi.strip(), flags=re.IGNORECASE)
-        folder = Path(sanitize_doi_dir(clean_doi))
-        folder.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description="Generate CS Reader pages from a single seed DOI.")
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Overwrite existing directories instead of skipping them.",
+    )
+    args = parser.parse_args()
 
-        seed_id = f"https://doi.org/{clean_doi}"
+    seed_clean = clean_doi(SEED_DOI)
+    dois = fetch_connected_dois(seed_clean)
+
+    saved = 0
+    skipped = 0
+
+    for doi in dois:
+        dir_name = sanitize_doi_dir(doi)
+        folder = Path(dir_name)
+
+        if folder.exists() and not args.force:
+            skipped += 1
+            print(f"[SKIP] {folder} already exists (use -f to overwrite)")
+            continue
+
+        folder.mkdir(parents=True, exist_ok=True)
+        seed_id = f"https://doi.org/{doi}"
         html_out = HTML_TEMPLATE.replace("__SEED_ID__", seed_id)
 
         out_file = folder / "index.html"
         out_file.write_text(html_out, encoding="utf-8")
-        print(f"Saved {out_file}")
+        saved += 1
+        print(f"[{saved}] Saved {out_file}")
+
+    print(f"Done. Saved: {saved}, Skipped: {skipped}")
 
 
 if __name__ == "__main__":
